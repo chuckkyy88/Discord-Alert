@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Watch CGV Yongsan IMAX showtimes for The Odyssey and notify Discord."""
+"""Watch CGV Yongsan IMAX showtimes for Dune: Part Three and notify Discord."""
 
 from __future__ import annotations
 
@@ -21,8 +21,8 @@ CGV_BOOKING_URL = "https://cgv.co.kr/cnm/movieBook/movie?movNo={movie_no}&siteNo
 
 SITE_NO = os.environ.get("CGV_SITE_NO", "0013")
 SITE_NAME = os.environ.get("CGV_SITE_NAME", "CGV 용산아이파크몰")
-MOVIE_NO = os.environ.get("CGV_MOV_NO", "30001323")
-MOVIE_NAME = os.environ.get("CGV_MOV_NAME", "오디세이")
+MOVIE_NO = os.environ.get("CGV_MOV_NO", "30001790")
+MOVIE_NAME = os.environ.get("CGV_MOV_NAME", "듄: 파트 3")
 FORMAT_KEYWORD = os.environ.get("CGV_FORMAT_KEYWORD", "IMAX")
 LOOKAHEAD_DAYS = int(os.environ.get("CGV_LOOKAHEAD_DAYS", "14"))
 IMAX_MIN_SEATS = int(os.environ.get("CGV_IMAX_MIN_SEATS", "500"))

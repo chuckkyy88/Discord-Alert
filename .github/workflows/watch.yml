@@ -38,8 +38,8 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: state.json
-          key: cgv-yongsan-imax-state-v1-${{ github.run_id }}-${{ github.run_attempt }}
-          restore-keys: cgv-yongsan-imax-state-v1-
+          key: cgv-yongsan-imax-30001790-state-v1-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: cgv-yongsan-imax-30001790-state-v1-
 
       - name: 감시 실행
         env:
@@ -47,8 +47,8 @@ jobs:
           DISCORD_USER_ID: ${{ vars.DISCORD_USER_ID }}
           CGV_SITE_NO: "0013"
           CGV_SITE_NAME: "CGV 용산아이파크몰"
-          CGV_MOV_NO: "30001323"
-          CGV_MOV_NAME: "오디세이"
+          CGV_MOV_NO: "30001790"
+          CGV_MOV_NAME: "듄: 파트 3"
           CGV_FORMAT_KEYWORD: "IMAX"
           CGV_LOOKAHEAD_DAYS: "14"
           CGV_IMAX_MIN_SEATS: "500"
@@ -62,4 +62,4 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: state.json
-          key: cgv-yongsan-imax-state-v1-${{ github.run_id }}-${{ github.run_attempt }}
+          key: cgv-yongsan-imax-30001790-state-v1-${{ github.run_id }}-${{ github.run_attempt }}
