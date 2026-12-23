@@ -3,6 +3,9 @@
 
 from __future__ import annotations
 
+import base64
+import hashlib
+import hmac
 import json
 import os
 import sys
@@ -16,7 +19,13 @@ from curl_cffi import requests
 
 KST = timezone(timedelta(hours=9))
 WEEKDAYS_KO = ("월", "화", "수", "목", "금", "토", "일")
-CGV_TIMETABLE_PROXY_URL = "https://mcp.aka.page/api/cgv/timetable"
+CGV_TIMETABLE_BY_SITE_URL = "https://cgv.co.kr/api/v1/booking/searchMovScnInfo"
+CGV_TIMETABLE_BY_SITE_SIGN_PATH = "/cnm/atkt/searchMovScnInfo"
+CGV_TIMETABLE_BY_MOVIE_URL = "https://api.cgv.co.kr/cnm/atkt/searchSchByMov"
+CGV_TIMETABLE_BY_MOVIE_SIGN_PATH = "/cnm/atkt/searchSchByMov"
+CGV_WARMUP_URL = "https://cgv.co.kr/cnm/movieBook/cinema"
+CGV_COMPANY_CODE = "A420"
+CGV_SIGNING_SECRET = "ydqXY0ocnFLmJGhr_zNzFcpjwAsXq_8JcBNURAkRscg"
 CGV_BOOKING_URL = "https://cgv.co.kr/cnm/movieBook/movie?movNo={movie_no}&siteNo={site_no}"
 
 SITE_NO = os.environ.get("CGV_SITE_NO", "0013")
@@ -63,50 +72,141 @@ def fetch_open_dates(_session: Any) -> list[str]:
     ]
 
 
-def fetch_showtimes(session: Any, ymd: str) -> list[dict[str, Any]]:
-    """Fetch normalized CGV rows through a public cache/proxy.
+def build_cgv_headers(sign_path: str, same_origin: bool = True) -> dict[str, str]:
+    timestamp = str(int(time.time()))
+    payload = f"{timestamp}|{sign_path}|".encode("utf-8")
+    signature = base64.b64encode(
+        hmac.new(CGV_SIGNING_SECRET.encode("utf-8"), payload, hashlib.sha256).digest()
+    ).decode("ascii")
+    headers = {
+        "Accept": "application/json",
+        "Accept-Language": "ko-KR",
+        "User-Agent": HEADERS["User-Agent"],
+        "X-TIMESTAMP": timestamp,
+        "X-SIGNATURE": signature,
+    }
+    if same_origin:
+        headers.update(
+            {
+                "Origin": "https://cgv.co.kr",
+                "Referer": CGV_WARMUP_URL,
+                "Sec-Fetch-Site": "same-origin",
+                "Sec-Fetch-Mode": "cors",
+                "Sec-Fetch-Dest": "empty",
+            }
+        )
+    return headers
 
-    CGV blocks GitHub-hosted runner IPs with HTTP 403.  The public endpoint is
-    rate-limited, so the workflow checks a 14-day window every 7.5 minutes.
-    """
+
+def warmup_cgv_session(session: Any) -> None:
+    try:
+        session.get(
+            CGV_WARMUP_URL,
+            headers={
+                "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                "Accept-Language": HEADERS["Accept-Language"],
+                "User-Agent": HEADERS["User-Agent"],
+            },
+            timeout=20,
+        )
+    except Exception as exc:
+        log(f"CGV session warmup skipped: {type(exc).__name__}: {exc}")
+
+
+def _to_int(value: Any) -> int | None:
+    if value is None or value == "":
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _request_cgv_rows(
+    session: Any,
+    url: str,
+    sign_path: str,
+    params: dict[str, str],
+    same_origin: bool,
+) -> list[dict[str, Any]]:
     response = session.get(
-        CGV_TIMETABLE_PROXY_URL,
-        params={
-            "playDate": ymd,
-            "theaterCode": SITE_NO,
-            "movieCode": MOVIE_NO,
-            "limit": "50",
-        },
-        headers={"Accept": "application/json", "User-Agent": HEADERS["User-Agent"]},
+        url,
+        params=params,
+        headers=build_cgv_headers(sign_path, same_origin=same_origin),
         timeout=30,
     )
     if response.status_code != 200:
-        raise RuntimeError(f"CGV timetable proxy failed: HTTP {response.status_code}")
+        raise RuntimeError(f"CGV API failed ({url}): HTTP {response.status_code}")
 
     body = decode_json_response(response)
-    if body.get("success") is not True:
-        raise RuntimeError(f"CGV timetable proxy error: {body.get('error') or body}")
-    rows = ((body.get("data") or {}).get("timetable") or [])
+    if body.get("statusCode") not in (0, "0"):
+        raise RuntimeError(
+            f"CGV API error ({url}): statusCode={body.get('statusCode')} "
+            f"{body.get('statusMessage') or ''}".strip()
+        )
+    rows = body.get("data") or []
     if not isinstance(rows, list):
-        raise RuntimeError("CGV timetable proxy returned an invalid timetable")
+        raise RuntimeError(f"CGV API returned invalid data ({url})")
+    return rows
+
+
+def fetch_showtimes(session: Any, ymd: str) -> list[dict[str, Any]]:
+    """Fetch normalized CGV showtime rows directly from CGV's booking API."""
+    try:
+        rows = _request_cgv_rows(
+            session,
+            CGV_TIMETABLE_BY_SITE_URL,
+            CGV_TIMETABLE_BY_SITE_SIGN_PATH,
+            {
+                "coCd": CGV_COMPANY_CODE,
+                "siteNo": SITE_NO,
+                "scnYmd": ymd,
+                "rtctlScopCd": "08",
+            },
+            same_origin=True,
+        )
+    except Exception as primary_exc:
+        log(f"Primary CGV route failed for {ymd}; trying fallback: {primary_exc}")
+        rows = _request_cgv_rows(
+            session,
+            CGV_TIMETABLE_BY_MOVIE_URL,
+            CGV_TIMETABLE_BY_MOVIE_SIGN_PATH,
+            {
+                "coCd": CGV_COMPANY_CODE,
+                "siteNo": SITE_NO,
+                "scnYmd": ymd,
+                "movNo": MOVIE_NO,
+                "rtctlScopCd": "01",
+            },
+            same_origin=False,
+        )
 
     normalized: list[dict[str, Any]] = []
     for row in rows:
-        if str(row.get("movieCode") or "") != MOVIE_NO:
+        if str(row.get("movNo") or "") != MOVIE_NO:
             continue
-        total = row.get("totalSeats")
+        total = _to_int(row.get("cpSeatCnt") if row.get("cpSeatCnt") is not None else row.get("stcnt"))
+        free = _to_int(row.get("frSeatCnt") if row.get("frSeatCnt") is not None else row.get("frtmpSeatCnt"))
         normalized.append(
             {
-                "scnYmd": str(row.get("playDate") or ymd),
-                "scnsrtTm": str(row.get("startTime") or "").replace(":", ""),
-                "scnendTm": str(row.get("endTime") or "").replace(":", ""),
-                "frSeatCnt": row.get("remainingSeats"),
+                "scnYmd": str(row.get("scnYmd") or ymd),
+                "scnsrtTm": str(row.get("scnsrtTm") or "").replace(":", ""),
+                "scnendTm": str(row.get("scnendTm") or "").replace(":", ""),
+                "frSeatCnt": free,
                 "cpSeatCnt": total,
-                "movNo": row.get("movieCode"),
-                "movNm": row.get("movieName"),
-                "siteNo": row.get("theaterCode"),
-                "siteNm": row.get("theaterName"),
-                "_proxyImax": isinstance(total, (int, float)) and total >= IMAX_MIN_SEATS,
+                "stcnt": total,
+                "movNo": row.get("movNo"),
+                "movNm": row.get("movNm") or row.get("prodNm"),
+                "siteNo": row.get("siteNo"),
+                "siteNm": row.get("siteNm"),
+                "scnsNm": row.get("scnsNm"),
+                "expoScnsNm": row.get("expoScnsNm"),
+                "movkndDsplNm": row.get("movkndDsplNm"),
+                "movkndDsplEnm": row.get("movkndDsplEnm"),
+                "prodNm": row.get("prodNm"),
+                "expoProdNm": row.get("expoProdNm"),
+                "engProdNm": row.get("engProdNm"),
+                "_proxyImax": total is not None and total >= IMAX_MIN_SEATS,
             }
         )
     return normalized
@@ -351,6 +451,7 @@ def main() -> int:
         return 2
 
     session = requests.Session(impersonate="chrome")
+    warmup_cgv_session(session)
     if os.environ.get("CGV_TEST_ALERT") == "1":
         return send_test_alert(session)
 
@@ -367,6 +468,7 @@ def main() -> int:
         iteration += 1
         if iteration % 60 == 0:
             session = requests.Session(impersonate="chrome")
+            warmup_cgv_session(session)
             log("HTTP session refreshed")
         check_once(session)
         if time.monotonic() + interval > deadline:
