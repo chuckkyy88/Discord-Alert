@@ -3,11 +3,9 @@
 
 from __future__ import annotations
 
-import base64
-import hashlib
-import hmac
 import json
 import os
+import re
 import sys
 import time
 from datetime import date, datetime, timedelta, timezone
@@ -19,19 +17,16 @@ from curl_cffi import requests
 
 KST = timezone(timedelta(hours=9))
 WEEKDAYS_KO = ("월", "화", "수", "목", "금", "토", "일")
-CGV_TIMETABLE_BY_SITE_URL = "https://cgv.co.kr/api/v1/booking/searchMovScnInfo"
-CGV_TIMETABLE_BY_SITE_SIGN_PATH = "/cnm/atkt/searchMovScnInfo"
-CGV_TIMETABLE_BY_MOVIE_URL = "https://api.cgv.co.kr/cnm/atkt/searchSchByMov"
-CGV_TIMETABLE_BY_MOVIE_SIGN_PATH = "/cnm/atkt/searchSchByMov"
-CGV_WARMUP_URL = "https://cgv.co.kr/cnm/movieBook/cinema"
-CGV_COMPANY_CODE = "A420"
-CGV_SIGNING_SECRET = "ydqXY0ocnFLmJGhr_zNzFcpjwAsXq_8JcBNURAkRscg"
+KOBIS_SCHEDULE_PAGE_URL = "https://www.kobis.or.kr/kobis/business/mast/thea/findTheaterSchedule.do"
+KOBIS_SCHEDULE_API_URL = "https://www.kobis.or.kr/kobis/business/mast/thea/findSchedule.do"
 CGV_BOOKING_URL = "https://cgv.co.kr/cnm/movieBook/movie?movNo={movie_no}&siteNo={site_no}"
 
 SITE_NO = os.environ.get("CGV_SITE_NO", "0013")
 SITE_NAME = os.environ.get("CGV_SITE_NAME", "CGV 용산아이파크몰")
 MOVIE_NO = os.environ.get("CGV_MOV_NO", "30001790")
 MOVIE_NAME = os.environ.get("CGV_MOV_NAME", "듄: 파트 3")
+KOBIS_THEATER_CODE = os.environ.get("KOBIS_THEATER_CODE", "001088")
+KOBIS_MOVIE_CODE = os.environ.get("KOBIS_MOVIE_CODE", "20262701")
 FORMAT_KEYWORD = os.environ.get("CGV_FORMAT_KEYWORD", "IMAX")
 LOOKAHEAD_DAYS = int(os.environ.get("CGV_LOOKAHEAD_DAYS", "14"))
 IMAX_MIN_SEATS = int(os.environ.get("CGV_IMAX_MIN_SEATS", "500"))
@@ -72,143 +67,98 @@ def fetch_open_dates(_session: Any) -> list[str]:
     ]
 
 
-def build_cgv_headers(sign_path: str, same_origin: bool = True) -> dict[str, str]:
-    timestamp = str(int(time.time()))
-    payload = f"{timestamp}|{sign_path}|".encode("utf-8")
-    signature = base64.b64encode(
-        hmac.new(CGV_SIGNING_SECRET.encode("utf-8"), payload, hashlib.sha256).digest()
-    ).decode("ascii")
-    headers = {
-        "Accept": "application/json",
-        "Accept-Language": "ko-KR",
-        "User-Agent": HEADERS["User-Agent"],
-        "X-TIMESTAMP": timestamp,
-        "X-SIGNATURE": signature,
-    }
-    if same_origin:
-        headers.update(
-            {
-                "Origin": "https://cgv.co.kr",
-                "Referer": CGV_WARMUP_URL,
-                "Sec-Fetch-Site": "same-origin",
-                "Sec-Fetch-Mode": "cors",
-                "Sec-Fetch-Dest": "empty",
-            }
-        )
-    return headers
+_KOBIS_CSRF_TOKEN = ""
 
 
-def warmup_cgv_session(session: Any) -> None:
-    try:
-        session.get(
-            CGV_WARMUP_URL,
-            headers={
-                "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-                "Accept-Language": HEADERS["Accept-Language"],
-                "User-Agent": HEADERS["User-Agent"],
-            },
-            timeout=20,
-        )
-    except Exception as exc:
-        log(f"CGV session warmup skipped: {type(exc).__name__}: {exc}")
-
-
-def _to_int(value: Any) -> int | None:
-    if value is None or value == "":
-        return None
-    try:
-        return int(value)
-    except (TypeError, ValueError):
-        return None
-
-
-def _request_cgv_rows(
-    session: Any,
-    url: str,
-    sign_path: str,
-    params: dict[str, str],
-    same_origin: bool,
-) -> list[dict[str, Any]]:
+def refresh_kobis_session(session: Any) -> str:
+    """Fetch KOBIS theater schedule page to initialize cookies and CSRFToken."""
+    global _KOBIS_CSRF_TOKEN
     response = session.get(
-        url,
-        params=params,
-        headers=build_cgv_headers(sign_path, same_origin=same_origin),
+        KOBIS_SCHEDULE_PAGE_URL,
+        headers={
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            "Accept-Language": HEADERS["Accept-Language"],
+            "User-Agent": HEADERS["User-Agent"],
+        },
         timeout=30,
     )
     if response.status_code != 200:
-        raise RuntimeError(f"CGV API failed ({url}): HTTP {response.status_code}")
+        raise RuntimeError(f"KOBIS schedule page failed: HTTP {response.status_code}")
 
-    body = decode_json_response(response)
-    if body.get("statusCode") not in (0, "0"):
-        raise RuntimeError(
-            f"CGV API error ({url}): statusCode={body.get('statusCode')} "
-            f"{body.get('statusMessage') or ''}".strip()
+    html = response.content.decode("utf-8", errors="ignore")
+    match = re.search(r"findSchedule\.do\?CSRFToken=([^\"'&\s]+)", html)
+    if not match:
+        raise RuntimeError("KOBIS CSRFToken not found")
+    _KOBIS_CSRF_TOKEN = match.group(1)
+    return _KOBIS_CSRF_TOKEN
+
+
+def _request_kobis_schedule(session: Any, ymd: str) -> list[dict[str, Any]]:
+    global _KOBIS_CSRF_TOKEN
+    for attempt in range(2):
+        token = _KOBIS_CSRF_TOKEN or refresh_kobis_session(session)
+        response = session.post(
+            KOBIS_SCHEDULE_API_URL,
+            params={"CSRFToken": token},
+            data={"theaCd": KOBIS_THEATER_CODE, "showDt": ymd},
+            headers={
+                "Accept": "application/json, text/javascript, */*; q=0.01",
+                "Accept-Language": HEADERS["Accept-Language"],
+                "User-Agent": HEADERS["User-Agent"],
+                "Referer": KOBIS_SCHEDULE_PAGE_URL,
+                "X-Requested-With": "XMLHttpRequest",
+            },
+            timeout=30,
         )
-    rows = body.get("data") or []
-    if not isinstance(rows, list):
-        raise RuntimeError(f"CGV API returned invalid data ({url})")
-    return rows
+        if response.status_code == 200:
+            try:
+                body = decode_json_response(response)
+            except Exception:
+                body = None
+            if isinstance(body, dict) and isinstance(body.get("schedule"), list):
+                return body["schedule"]
+
+        if attempt == 0:
+            _KOBIS_CSRF_TOKEN = ""
+            refresh_kobis_session(session)
+            continue
+        raise RuntimeError(f"KOBIS schedule API failed for {ymd}: HTTP {response.status_code}")
+    return []
 
 
 def fetch_showtimes(session: Any, ymd: str) -> list[dict[str, Any]]:
-    """Fetch normalized CGV showtime rows directly from CGV's booking API."""
-    try:
-        rows = _request_cgv_rows(
-            session,
-            CGV_TIMETABLE_BY_SITE_URL,
-            CGV_TIMETABLE_BY_SITE_SIGN_PATH,
-            {
-                "coCd": CGV_COMPANY_CODE,
-                "siteNo": SITE_NO,
-                "scnYmd": ymd,
-                "rtctlScopCd": "08",
-            },
-            same_origin=True,
-        )
-    except Exception as primary_exc:
-        log(f"Primary CGV route failed for {ymd}; trying fallback: {primary_exc}")
-        rows = _request_cgv_rows(
-            session,
-            CGV_TIMETABLE_BY_MOVIE_URL,
-            CGV_TIMETABLE_BY_MOVIE_SIGN_PATH,
-            {
-                "coCd": CGV_COMPANY_CODE,
-                "siteNo": SITE_NO,
-                "scnYmd": ymd,
-                "movNo": MOVIE_NO,
-                "rtctlScopCd": "01",
-            },
-            same_origin=False,
-        )
-
+    """Fetch normalized showtime rows from KOFIC KOBIS official theater schedule."""
+    rows = _request_kobis_schedule(session, ymd)
     normalized: list[dict[str, Any]] = []
     for row in rows:
-        if str(row.get("movNo") or "") != MOVIE_NO:
+        movie_cd = str(row.get("movieCd") or "").strip()
+        movie_nm = str(row.get("movieNm") or "").strip()
+        if KOBIS_MOVIE_CODE and movie_cd != KOBIS_MOVIE_CODE:
             continue
-        total = _to_int(row.get("cpSeatCnt") if row.get("cpSeatCnt") is not None else row.get("stcnt"))
-        free = _to_int(row.get("frSeatCnt") if row.get("frSeatCnt") is not None else row.get("frtmpSeatCnt"))
-        normalized.append(
-            {
-                "scnYmd": str(row.get("scnYmd") or ymd),
-                "scnsrtTm": str(row.get("scnsrtTm") or "").replace(":", ""),
-                "scnendTm": str(row.get("scnendTm") or "").replace(":", ""),
-                "frSeatCnt": free,
-                "cpSeatCnt": total,
-                "stcnt": total,
-                "movNo": row.get("movNo"),
-                "movNm": row.get("movNm") or row.get("prodNm"),
-                "siteNo": row.get("siteNo"),
-                "siteNm": row.get("siteNm"),
-                "scnsNm": row.get("scnsNm"),
-                "expoScnsNm": row.get("expoScnsNm"),
-                "movkndDsplNm": row.get("movkndDsplNm"),
-                "movkndDsplEnm": row.get("movkndDsplEnm"),
-                "prodNm": row.get("prodNm"),
-                "expoProdNm": row.get("expoProdNm"),
-                "engProdNm": row.get("engProdNm"),
-                "_proxyImax": total is not None and total >= IMAX_MIN_SEATS,
-            }
-        )
+        screen_nm = str(row.get("scrnNm") or "").strip()
+        raw_times = str(row.get("showTm") or "").split(",")
+        for raw_time in raw_times:
+            hhmm = raw_time.strip().replace(":", "")
+            if not hhmm:
+                continue
+            normalized.append(
+                {
+                    "scnYmd": ymd,
+                    "scnsrtTm": hhmm,
+                    "scnendTm": "",
+                    "frSeatCnt": None,
+                    "cpSeatCnt": None,
+                    "stcnt": None,
+                    "movNo": MOVIE_NO,
+                    "movNm": movie_nm or MOVIE_NAME,
+                    "siteNo": SITE_NO,
+                    "siteNm": SITE_NAME,
+                    "scnsNm": screen_nm,
+                    "expoScnsNm": screen_nm,
+                    "movkndDsplNm": movie_nm,
+                    "_proxyImax": False,
+                }
+            )
     return normalized
 
 
@@ -451,7 +401,6 @@ def main() -> int:
         return 2
 
     session = requests.Session(impersonate="chrome")
-    warmup_cgv_session(session)
     if os.environ.get("CGV_TEST_ALERT") == "1":
         return send_test_alert(session)
 
@@ -468,7 +417,8 @@ def main() -> int:
         iteration += 1
         if iteration % 60 == 0:
             session = requests.Session(impersonate="chrome")
-            warmup_cgv_session(session)
+            global _KOBIS_CSRF_TOKEN
+            _KOBIS_CSRF_TOKEN = ""
             log("HTTP session refreshed")
         check_once(session)
         if time.monotonic() + interval > deadline:
